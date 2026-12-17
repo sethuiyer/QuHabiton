@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+# Keep local check-ins and exported habit reports out of Git.
+*.db
+*.db-*
+*.sqlite*
+*.png
+!docs/demo.png

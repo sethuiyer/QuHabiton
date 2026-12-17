@@ -1,290 +1,433 @@
-import numpy as np
-from qiskit import QuantumCircuit, Aer, execute
-from qiskit.circuit.library import ZZFeatureMap
-from qiskit.algorithms.optimizers import COBYLA
-from qiskit_machine_learning.algorithms import VQC
-from qiskit.utils import QuantumInstance
-from sklearn.model_selection import train_test_split
-import matplotlib.pyplot as plt
-import networkx as nx
+"""QuHabiton: a local habit tracker with optional quantum and topology experiments."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import random
+import sqlite3
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+
+DAY = timedelta(days=1)
+
 
 class QuHabiton:
-    def __init__(self, name, difficulty, frequency):
+    """One observation per day. Unobserved days carry no evidence."""
+
+    def __init__(self, name, difficulty=5, frequency=7):
+        if not name.strip() or name != name.strip() or not name.isprintable():
+            raise ValueError("Use a nonempty habit name without surrounding whitespace.")
+        if type(difficulty) is not int or not 1 <= difficulty <= 10:
+            raise ValueError("Difficulty must be an integer from 1 to 10.")
+        if type(frequency) is not int or not 1 <= frequency <= 7:
+            raise ValueError("Weekly frequency must be an integer from 1 to 7.")
         self.name = name
         self.difficulty = difficulty
         self.frequency = frequency
-        self.success_rate = 0.0
-        self.score = 0.0
-        self.amplitude = self._initialize_amplitude()
-        self.spin = self._calculate_spin()
-        self.charge = self._calculate_charge()
-        self.entanglement = {}
+        # Keep the original visual metaphors separate from the probabilities.
+        self.spin = 1 / (1 + math.exp(-frequency / difficulty))
+        self.charge = (frequency - difficulty) / 10
+        self.history: dict[date, bool] = {}
+        self.links: dict[QuHabiton, float] = {}
 
-    def _initialize_amplitude(self):
-        theta = np.pi / (2 * self.difficulty)
-        return complex(np.cos(theta), np.sin(theta))
+    def update(self, success: bool, day: date | None = None):
+        """Record or correct a day. Undated calls advance the in-memory simulation."""
+        if type(success) is not bool:
+            raise ValueError("A check-in must be True or False.")
+        if day is None:
+            day = max(self.history) + DAY if self.history else date.today()
+        if type(day) is not date:
+            raise ValueError("A check-in needs a calendar date.")
+        self.history[day] = success
 
-    def _calculate_spin(self):
-        return 1 / (1 + np.exp(-self.frequency / self.difficulty))
+    @property
+    def success_rate(self):
+        return sum(self.history.values()) / len(self.history) if self.history else 0.0
 
-    def _calculate_charge(self):
-        return (self.frequency - self.difficulty) / 10
-
-    def update_amplitude(self):
-        theta = np.pi * self.success_rate / (2 * self.difficulty)
-        self.amplitude = complex(np.cos(theta), np.sin(theta))
-
-    def get_success_probability(self):
-        return abs(self.amplitude) ** 2
-
-    def measure(self):
-        prob_success = self.get_success_probability()
-        return np.random.random() < prob_success
-
-    def update(self, success):
-        self.success_rate = (self.success_rate * self.frequency + int(success)) / (self.frequency + 1)
-        self.update_amplitude()
-        if success:
-            self.amplitude *= 1.1
-        else:
-            self.amplitude *= 0.9
-        self.amplitude /= abs(self.amplitude)  # Normalize
+    @property
+    def score(self):
+        """One difficulty-weighted reward per actual completion."""
+        return self.difficulty * sum(self.history.values())
 
     def entangle(self, other_habit, strength):
-        self.entanglement[other_habit.name] = strength
-        other_habit.entanglement[self.name] = strength
+        """Couple the estimates symmetrically. Zero removes the link."""
+        if self.name == other_habit.name:
+            raise ValueError("Choose two different habits to link.")
+        if not 0 <= strength <= 1:
+            raise ValueError("Link strength must be between 0 and 1.")
+        for first, second in ((self, other_habit), (other_habit, self)):
+            if strength:
+                first.links[second] = strength
+            else:
+                first.links.pop(second, None)
 
-    def apply_entanglement(self):
-        for habit_name, strength in self.entanglement.items():
-            self.amplitude += strength * 0.1j
-        self.amplitude /= abs(self.amplitude)  # Normalize
+    @property
+    def entanglement(self):
+        return {peer.name: weight for peer, weight in self.links.items()}
+
+    def _recent(self, before):
+        # Exclude even same-day observations when reconstructing training features.
+        dates = sorted(d for d in self.history if before is None or d < before)
+        return [(d, self.history[d]) for d in dates[-30:]]
+
+    @staticmethod
+    def _rate(recent):
+        # A uniform Beta(1, 1) prior keeps both outcomes possible.
+        return (1 + sum(done for _, done in recent)) / (2 + len(recent))
+
+    def features(self, day=None):
+        """Five inputs in [0, 1], built entirely from the past."""
+        recent = self._recent(day)
+        base = self._rate(recent)
+        weekday = base
+        if day is not None:
+            matches = [done for d, done in recent if d.weekday() == day.weekday()]
+            # Shrink a sparse weekday estimate towards the habit's overall rate.
+            weekday = (sum(matches) + 4 * base) / (len(matches) + 4)
+
+        # Read peers' independent rates, never their coupled estimates. This
+        # also makes cycles safe and the result independent of update order.
+        shift = sum(
+            weight * (peer._rate(peer._recent(day)) - 0.5) for peer, weight in self.links.items()
+        )
+        coupling = shift / max(1.0, sum(self.links.values()))
+        return self.difficulty / 10, self.frequency / 7, base, weekday, 0.5 + coupling
+
+    def amplitudes(self, day=None):
+        """Return the normalized (miss, done) amplitudes of a simulated qubit."""
+        _, _, _, p, peer = self.features(day)
+        # |peer - 1/2| <= 1/2. Bounded influence keeps p strictly inside (0, 1).
+        p += (peer - 0.5) * p * (1 - p)
+        return math.sqrt(1 - p), math.sqrt(p)
+
+    @property
+    def amplitude(self):
+        """Success component for callers using the original single-amplitude API."""
+        return self.amplitudes()[1]
+
+    def get_success_probability(self, day=None):
+        return abs(self.amplitudes(day)[1]) ** 2
+
+    def measure(self, rng=None, day=None):
+        return (rng or random).random() < self.get_success_probability(day)
+
 
 class QuHabitonSystem:
-    def __init__(self, n_dimensions=5):
-        self.habits = {}
+    def __init__(self, n_dimensions=5, seed=None):
+        if type(n_dimensions) is not int or n_dimensions < 1:
+            raise ValueError("Use at least one dimension.")
+        self.habits: dict[str, QuHabiton] = {}
         self.n_dimensions = n_dimensions
-        self.distance_matrix = None
-        self.embedded_points = None
-        self.scaler = StandardScaler()
+        self.rng = random.Random(seed)
 
-    def add_habit(self, name, difficulty, frequency):
-        self.habits[name] = QuHabiton(name, difficulty, frequency)
+    def add_habit(self, name, difficulty=5, frequency=7):
+        if name in self.habits:
+            raise ValueError(f"There's already a habit called {name!r}.")
+        habit = QuHabiton(name, difficulty, frequency)
+        self.habits[name] = habit
+        return habit
+
+    def habit(self, name):
+        if name not in self.habits:
+            raise ValueError(f"Unknown habit {name!r}. Use 'status' to list your habits.")
+        return self.habits[name]
 
     def entangle_habits(self, habit1_name, habit2_name, strength):
-        self.habits[habit1_name].entangle(self.habits[habit2_name], strength)
+        self.habit(habit1_name).entangle(self.habit(habit2_name), strength)
 
-    def simulate_day(self):
-        for habit in self.habits.values():
-            habit.apply_entanglement()
-            success = habit.measure()
-            habit.update(success)
-        self._update_scores()
+    def _next_day(self):
+        latest = max((d for h in self.habits.values() for d in h.history), default=None)
+        return latest + DAY if latest else date.today()
 
-    def _update_scores(self):
-        self._update_manifold()
-        topological_factor = self._calculate_topological_factor()
-        for habit in self.habits.values():
-            manifold_factor = self._calculate_manifold_factor(habit)
-            habit.score += habit.get_success_probability() * manifold_factor * topological_factor
+    def simulate_day(self, day=None):
+        """Sample all outcomes from one snapshot. Only the in-memory demo uses this."""
+        day = day or self._next_day()
+        if any(day in h.history for h in self.habits.values()):
+            raise ValueError("Simulation would replace an existing observation.")
+        outcomes = {h.name: h.measure(self.rng, day) for h in self.habits.values()}
+        for name, done in outcomes.items():
+            self.habits[name].update(done, day)
+        return outcomes
 
-    def _update_manifold(self):
-        habit_vectors = np.array([[h.difficulty, h.frequency, h.success_rate, h.score, h.get_success_probability()] for h in self.habits.values()])
-        normalized_vectors = self.scaler.fit_transform(habit_vectors)
-        self.distance_matrix = squareform(pdist(normalized_vectors))
-        mds = MDS(n_components=self.n_dimensions, dissimilarity='precomputed', random_state=42, max_iter=300, n_init=10)
-        self.embedded_points = mds.fit_transform(self.distance_matrix)
+    def _forecast_dates(self, days, start):
+        if not self.habits or type(days) is not int or not 1 <= days <= 31:
+            raise ValueError("Forecasts need a habit and a horizon of 1 to 31 days.")
+        start = start or self._next_day()
+        return [start + i * DAY for i in range(days)]
 
-    def _calculate_manifold_factor(self, habit):
-        if len(self.habits) < 2:
-            return 1.0
-        habit_vector = np.array([habit.difficulty, habit.frequency, habit.success_rate, habit.score, habit.get_success_probability()])
-        distances = np.linalg.norm(self.embedded_points - habit_vector, axis=1)
-        nearest_distance = np.min(distances[distances > 0])
-        return 1 + 1 / (1 + nearest_distance)
+    def predict_future(self, days=4, start=None):
+        """P(done | check-in), one row per date, columns in habit insertion order."""
+        return [
+            [h.get_success_probability(day) for h in self.habits.values()]
+            for day in self._forecast_dates(days, start)
+        ]
 
-    def _calculate_topological_factor(self):
-        if len(self.habits) < 3:
-            return 1.0
-        diagrams = ripser(self.embedded_points)['dgms']
-        persistence = np.sum([np.sum(diag[:, 1] - diag[:, 0]) for diag in diagrams])
-        return 1 + persistence / len(self.habits)
+    def plot(self, path, start=None, days=4):
+        from quhabiton_lab import plot_report
+
+        start = start or self._next_day()
+        plot_report(self, path, start, self.predict_future(days, start))
 
     def visualize_bloch_sphere(self):
-        fig = plt.figure(figsize=(12, 8))
-        ax = fig.add_subplot(111, projection='3d')
-        
-        for habit in self.habits.values():
-            theta = 2 * np.arccos(habit.amplitude.real)
-            phi = np.arctan2(habit.amplitude.imag, habit.amplitude.real)
-            x = np.sin(theta) * np.cos(phi)
-            y = np.sin(theta) * np.sin(phi)
-            z = np.cos(theta)
-            ax.scatter(x, y, z, label=habit.name)
-        
-        u, v = np.mgrid[0:2*np.pi:20j, 0:np.pi:10j]
-        x = np.cos(u)*np.sin(v)
-        y = np.sin(u)*np.sin(v)
-        z = np.cos(v)
-        ax.plot_wireframe(x, y, z, color="gray", alpha=0.1)
-        
-        ax.set_xlabel("X")
-        ax.set_ylabel("Y")
-        ax.set_zlabel("Z")
-        ax.legend()
-        plt.title("QuHabitons on Bloch Sphere")
-        plt.show()
+        from quhabiton_lab import show_panel
+
+        show_panel(self, "bloch")
 
     def visualize_entanglement(self):
-        G = nx.Graph()
-        for habit in self.habits.values():
-            G.add_node(habit.name, spin=habit.spin, charge=habit.charge)
-            for other_habit, strength in habit.entanglement.items():
-                G.add_edge(habit.name, other_habit, weight=strength)
+        from quhabiton_lab import show_panel
 
-        pos = nx.spring_layout(G)
-        plt.figure(figsize=(12, 8))
-        nx.draw_networkx_nodes(G, pos, node_color=[h.charge for h in self.habits.values()], 
-                               node_size=[h.spin*1000 for h in self.habits.values()], 
-                               cmap=plt.cm.RdYlBu)
-        nx.draw_networkx_edges(G, pos, width=[G[u][v]['weight']*5 for u,v in G.edges()])
-        nx.draw_networkx_labels(G, pos)
-        plt.title("QuHabiton Entanglement Network")
-        plt.axis('off')
-        plt.show()
+        show_panel(self, "links")
 
     def visualize_manifold(self):
-        if len(self.habits) < 2:
-            print("Need at least 2 habits to visualize.")
-            return
-        
-        plt.figure(figsize=(10, 8))
-        plt.scatter(self.embedded_points[:, 0], self.embedded_points[:, 1])
-        for i, habit in enumerate(self.habits.values()):
-            plt.annotate(habit.name, (self.embedded_points[i, 0], self.embedded_points[i, 1]))
-        plt.title('Habit Manifold Visualization')
-        plt.show()
+        from quhabiton_lab import show_panel
+
+        show_panel(self, "map")
 
     def visualize_topology(self):
-        if len(self.habits) < 3:
-            print("Need at least 3 habits for topological analysis.")
-            return
-        
-        diagrams = ripser(self.embedded_points)['dgms']
-        plot_diagrams(diagrams, show=True)
+        from quhabiton_lab import show_panel
+
+        show_panel(self, "topology")
+
 
 class QuHabitonQML(QuHabitonSystem):
-    def __init__(self, n_dimensions=5):
-        super().__init__(n_dimensions)
+    """Use the deterministic baseline until a VQC has explicitly been fitted."""
+
+    def __init__(self, n_dimensions=5, seed=None):
+        super().__init__(n_dimensions, seed)
         self.qml_model = None
-        self.prediction_history = []
 
-    def train_qml_model(self):
-        # Prepare data
-        X = np.array([[h.difficulty, h.frequency, h.success_rate, h.score, h.get_success_probability()] 
-                      for h in self.habits.values()])
-        y = np.array([h.measure() for h in self.habits.values()])
-        
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2)
+    def training_rows(self):
+        events = sorted((d, h.name) for h in self.habits.values() for d in h.history)
+        for day, name in events[-120:]:
+            h = self.habits[name]
+            yield day, h.features(day), int(h.history[day]), h.get_success_probability(day)
 
-        # Define quantum circuit
-        feature_map = ZZFeatureMap(feature_dimension=5, reps=2)
-        ansatz = QuantumCircuit(5)
-        for i in range(5):
-            ansatz.ry(np.pi/2, i)
-            ansatz.cx(i, (i+1)%5)
+    def train_qml_model(self, seed=42):
+        from quhabiton_lab import fit_vqc
 
-        # Create VQC instance
-        qi = QuantumInstance(Aer.get_backend('aer_simulator'), shots=1024)
-        optimizer = COBYLA(maxiter=100)
-        self.qml_model = VQC(feature_map=feature_map,
-                             ansatz=ansatz,
-                             optimizer=optimizer,
-                             quantum_instance=qi)
+        self.qml_model, comparison = fit_vqc(list(self.training_rows()), seed)
+        return comparison
 
-        # Train model
-        self.qml_model.fit(X_train, y_train)
-
-        # Evaluate model
-        score = self.qml_model.score(X_test, y_test)
-        print(f"QML Model Accuracy: {score}")
-
-    def predict_future(self, days=4):
+    def predict_future(self, days=4, start=None):
         if self.qml_model is None:
-            self.train_qml_model()
+            return super().predict_future(days, start)
+        inputs = [
+            h.features(day) for day in self._forecast_dates(days, start) for h in self.habits.values()
+        ]
+        return self.qml_model.predict_proba(inputs)[:, 1].reshape(days, -1).tolist()
 
-        predictions = []
-        current_state = np.array([[h.difficulty, h.frequency, h.success_rate, h.score, h.get_success_probability()] 
-                                  for h in self.habits.values()])
-        
-        for _ in range(days):
-            day_prediction = self.qml_model.predict(current_state)
-            predictions.append(day_prediction)
-            
-            # Update current_state based on predictions
-            for i, habit in enumerate(self.habits.values()):
-                habit.update(bool(day_prediction[i]))
-            current_state = np.array([[h.difficulty, h.frequency, h.success_rate, h.score, h.get_success_probability()] 
-                                      for h in self.habits.values()])
+    def visualize_predictions(self, days=4):
+        from quhabiton_lab import show_panel
 
-        self.prediction_history.append(predictions)
-        return predictions
+        show_panel(self, "forecast", days)
 
-    def calculate_future_score(self, predictions):
-        future_scores = {}
-        for name, habit in self.habits.items():
-            future_success_rate = sum(pred[i] for pred in predictions) / len(predictions)
-            future_score = habit.score + (future_success_rate * habit.difficulty * habit.frequency)
-            future_scores[name] = future_score
-        return future_scores
 
-    def update_scores_with_prediction(self):
-        predictions = self.predict_future()
-        future_scores = self.calculate_future_score(predictions)
-        
-        for name, habit in self.habits.items():
-            prediction_factor = future_scores[name] / habit.score if habit.score != 0 else 1
-            habit.score *= (1 + prediction_factor) / 2  # Blend current score with predicted future score
+def demo(seed=42, days=30):
+    """Reproducible original four-habit experiment, disconnected from the database."""
+    system = QuHabitonQML(seed=seed)
+    for name, difficulty, frequency in [
+        ("Meditation", 5, 1),
+        ("Exercise", 7, 3),
+        ("Reading", 3, 1),
+        ("Coding", 6, 2),
+    ]:
+        system.add_habit(name, difficulty, frequency)
+    system.entangle_habits("Meditation", "Exercise", 0.5)
+    system.entangle_habits("Reading", "Coding", 0.7)
+    for i in range(days):
+        system.simulate_day(date(2024, 8, 5) + i * DAY)
+    return system
 
-    def simulate_day(self):
-        super().simulate_day()
-        self.update_scores_with_prediction()
 
-    def visualize_predictions(self):
-        if not self.prediction_history:
-            print("No predictions available. Run predict_future() first.")
-            return
+# Only the tracker commands below write to the personal database.
+def load_system(db):
+    system = QuHabitonQML()
+    for row in db.execute("SELECT name, difficulty, frequency FROM habits ORDER BY name"):
+        system.add_habit(*row)
+    for row in db.execute("SELECT first, second, strength FROM links"):
+        system.entangle_habits(*row)
+    for name, day, done in db.execute("SELECT name, day, done FROM checkins"):
+        system.habit(name).update(bool(done), date.fromisoformat(day))
+    return system
 
-        latest_prediction = self.prediction_history[-1]
-        habit_names = list(self.habits.keys())
 
-        plt.figure(figsize=(12, 6))
-        for i, habit in enumerate(habit_names):
-            plt.plot(range(1, 5), [pred[i] for pred in latest_prediction], label=habit, marker='o')
+def use_tracker(args, today):
+    path = args.db.expanduser()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS habits (
+                name TEXT PRIMARY KEY, difficulty INTEGER NOT NULL, frequency INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS checkins (
+                name TEXT REFERENCES habits(name), day TEXT, done INTEGER CHECK(done IN (0,1)),
+                PRIMARY KEY(name, day)
+            );
+            CREATE TABLE IF NOT EXISTS links (
+                first TEXT REFERENCES habits(name), second TEXT REFERENCES habits(name),
+                strength REAL NOT NULL, PRIMARY KEY(first, second)
+            );
+        """)
+        action = args.command
+        db.execute("BEGIN IMMEDIATE" if action in ("add", "log", "link") else "BEGIN")
+        system = load_system(db)
+        if action == "add":
+            habit = system.add_habit(args.name, args.difficulty, args.frequency)
+            db.execute(
+                "INSERT INTO habits VALUES (?,?,?)", (habit.name, habit.difficulty, habit.frequency)
+            )
+        elif action == "log":
+            habit = system.habit(args.name)
+            day = args.date or today
+            if day > today:
+                raise ValueError("Check-ins can only be logged for today or a past date.")
+            if args.result == "clear":
+                db.execute("DELETE FROM checkins WHERE name=? AND day=?", (habit.name, day.isoformat()))
+                habit.history.pop(day, None)
+            else:
+                done = args.result == "done"
+                habit.update(done, day)
+                db.execute(
+                    """INSERT INTO checkins VALUES (?,?,?)
+                              ON CONFLICT(name, day) DO UPDATE SET done=excluded.done""",
+                    (habit.name, day.isoformat(), done),
+                )
+        elif action == "link":
+            first, second = sorted((args.first, args.second))
+            system.entangle_habits(first, second, args.strength)
+            if args.strength:
+                db.execute("INSERT OR REPLACE INTO links VALUES (?,?,?)", (first, second, args.strength))
+            else:
+                db.execute("DELETE FROM links WHERE first=? AND second=?", (first, second))
+    return system
 
-        plt.title("4-Day Habit Success Predictions")
-        plt.xlabel("Day")
-        plt.ylabel("Predicted Success (0 or 1)")
-        plt.legend()
-        plt.yticks([0, 1])
-        plt.grid(True)
-        plt.show()
 
-# Example usage
-system = QuHabitonQML()
-system.add_habit("Meditation", difficulty=5, frequency=1)
-system.add_habit("Exercise", difficulty=7, frequency=3)
-system.add_habit("Reading", difficulty=3, frequency=1)
-system.add_habit("Coding", difficulty=6, frequency=2)
+def print_status(system, today):
+    print(f"QuHabiton  /  {today}  /  last 7 days ending today")
+    if not system.habits:
+        print("No habits yet. Run python quhabiton.py add Exercise --frequency 3")
+        return
+    for h in system.habits.values():
+        week = [h.history.get(today - i * DAY) for i in reversed(range(7))]
+        result = {True: "done", False: "missed", None: "unlogged"}[week[-1]]
+        rate = (
+            f"{sum(h.history.values())}/{len(h.history)} done ({h.success_rate:.1%})"
+            if h.history
+            else "no check-ins"
+        )
+        probability = h.get_success_probability()
+        print(
+            f"{h.name}  |  {result}  |  {week.count(True)}/{h.frequency} weekly goal"
+            f"  |  {rate}  |  {probability:.1%} estimate"
+            f"  |  {h.score} points"
+        )
+        if h.links:
+            print("  Linked to " + ", ".join(f"{peer.name} ({w:g})" for peer, w in h.links.items()))
 
-system.entangle_habits("Meditation", "Exercise", 0.5)
-system.entangle_habits("Reading", "Coding", 0.7)
 
-for _ in range(30):  # Simulate for 30 days
-    system.simulate_day()
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument(
+        "--db",
+        type=Path,
+        default=Path("~/.quhabiton/habits.sqlite3"),
+        help="Personal SQLite file (default: ~/.quhabiton/habits.sqlite3)",
+    )
+    commands = cli.add_subparsers(dest="command")
+    add = commands.add_parser("add", help="Create a habit")
+    add.add_argument("name")
+    add.add_argument("--difficulty", type=int, default=5, help="1–10 points per completion")
+    add.add_argument("--frequency", type=int, default=7, help="Target days per week (1–7)")
+    log = commands.add_parser("log", help="Check in, correct or clear a day")
+    log.add_argument("name")
+    log.add_argument("result", choices=["done", "missed", "clear"])
+    log.add_argument("--date", type=date.fromisoformat, metavar="YYYY-MM-DD")
+    link = commands.add_parser("link", help="Set a symmetric link or use 0 to remove it")
+    link.add_argument("first")
+    link.add_argument("second")
+    link.add_argument("strength", type=float, help="Link weight from 0 to 1")
+    commands.add_parser("status", help="Show progress for your saved habits")
+    history = commands.add_parser("history", help="Show a habit's dated check-ins")
+    history.add_argument("name")
+    for name, help_text in [
+        ("forecast", "Estimate outcomes from your logs"),
+        ("demo", "Run the original four-habit simulation in memory"),
+    ]:
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--days", type=int, default=4, help="Forecast horizon (1–31)")
+        sub.add_argument("--qml", action="store_true", help="Fit the optional five-qubit classifier")
+        sub.add_argument("--plot", type=Path, metavar="FILE.png", help="Save a visual report")
+        if name == "demo":
+            sub.add_argument("--seed", type=int, default=42)
+    return cli
 
-system.predict_future()
-system.visualize_predictions()
 
-for name, habit in system.habits.items():
-    print(f"{name}: Score = {habit.score:.2f}, Success Rate = {habit.success_rate:.2%}, Success Probability = {habit.get_success_probability():.2%}")
+def main(argv=None):
+    cli = parser()
+    args = cli.parse_args(argv)
+    if not args.command:
+        args = cli.parse_args(["demo"])
+    try:
+        if args.command == "demo":
+            system = demo(args.seed)
+            today = system._next_day() - DAY
+            print(f"Demo  /  30 synthetic days  /  seed {args.seed}  /  no data saved")
+            print_status(system, today)
+        else:
+            today = date.today()
+            system = use_tracker(args, today)
+            if args.command == "history":
+                habit = system.habit(args.name)
+                if not habit.history:
+                    print(f"No check-ins for {habit.name}.")
+                for day, done in sorted(habit.history.items()):
+                    print(day, "done" if done else "missed")
+                return
+            if args.command != "forecast":
+                if args.command == "log":
+                    print(args.date or today, args.name, args.result)
+                print_status(system, today)
+                return
 
+        if not 1 <= args.days <= 31 or not system.habits:
+            raise ValueError("Forecasts need a habit and a horizon of 1 to 31 days.")
+        if args.plot:
+            if args.plot.suffix.lower() != ".png":
+                raise ValueError("Use a .png extension for the report.")
+            if args.plot.exists() and not args.plot.is_file():
+                raise ValueError("Choose a PNG file.")
+            if (
+                args.plot.exists()
+                and args.command == "forecast"
+                and args.plot.samefile(args.db.expanduser())
+            ):
+                raise ValueError("Choose a report path separate from your database.")
+        if args.qml:
+            n, baseline, vqc = system.train_qml_model()
+            print(
+                f"Last {n} held-out check-ins  /  Brier score (lower is better)"
+                f"  /  baseline {baseline:.4f}  /  VQC {vqc:.4f}"
+            )
+        first = today + DAY
+        predictions = system.predict_future(args.days, first)
+        print("VQC" if args.qml else "Baseline", " /  estimated chance of success if logged")
+        for i, row in enumerate(predictions):
+            print(first + i * DAY, "  ".join(f"{name} {p:.1%}" for name, p in zip(system.habits, row)))
+        if args.plot:
+            from quhabiton_lab import plot_report
+
+            plot_report(system, args.plot, first, predictions, synthetic=args.command == "demo")
+            print("Report saved to", args.plot)
+        if args.command == "demo":
+            print("Start tracking with python quhabiton.py add Exercise --frequency 3")
+    except ImportError as error:
+        cli.error(f"{error}. For optional experiments run python -m pip install -r requirements-lab.txt")
+    except (ValueError, OSError, sqlite3.Error) as error:
+        cli.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
